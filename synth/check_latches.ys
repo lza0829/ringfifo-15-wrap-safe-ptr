@@ -1,0 +1,8 @@
+# yosys 综合脚本：读入环队，检查锁存推断
+read_verilog ../rtl/ring_fifo.v ../rtl/ring_fifo_top.v
+hierarchy -check -top ring_fifo_top
+proc; opt; fsm; opt; memory; opt
+techmap; opt
+stat
+# 导出检查用日志；真正锁存检测由后端解析 yosys 警告/单元
+write_verilog -noattr /tmp/ringfifo_synth_out.v
