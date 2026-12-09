@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 import os
-import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from .catalog import DRILLS, INSTANCES
-from .workspace import RingWorkspace
+from .workspace import GREEN, RED, RingWorkspace
 
 ROOT = Path(
     os.environ.get("环队目录")
@@ -36,7 +35,16 @@ class DrillBody(BaseModel):
     编号: str = Field(min_length=1)
 
 
+class SimBody(BaseModel):
+    模式: str = Field(default=GREEN, pattern="^(green|red)$")
+
+
+class ExportBody(BaseModel):
+    模式: str = Field(default=GREEN, pattern="^(green|red)$")
+
+
 def _gates(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    # 门闩只认绿态交付；红态炸数证据不得参与门闩判定
     sim = (extra or {}).get("仿真") or ws._last_sim
     synth = (extra or {}).get("综合") or ws._last_synth
     if sim is None:
@@ -48,13 +56,27 @@ def _gates(extra: dict[str, Any] | None = None) -> dict[str, Any]:
     sim_ms = float(sim.get("耗时毫秒") or 0)
     synth_ms = float(synth.get("耗时毫秒") or 0)
     latch = int(synth.get("锁存告警") or 0)
+    illegal = int(sim.get("非法水位条数") or 0)
+    order_n = int(sim.get("乱序条数") or 0)
     return {
         "进程异常": {"通过": faults == 0, "实际": faults, "上限": 0, "说明": "仿真/综合不得异常退出"},
         "仿真对拍": {
             "通过": bool(sim.get("通过")) and fail_n == 0,
             "实际": fail_n,
             "上限": 0,
-            "说明": "波形节拍与期望水位须一致",
+            "说明": "波形节拍与期望水位须一致（绿态口径）",
+        },
+        "回绕水位合法": {
+            "通过": illegal == 0 and bool(sim.get("通过")),
+            "实际": illegal,
+            "上限": 0,
+            "说明": "回绕后水位不得越界或下溢",
+        },
+        "回绕先进先出": {
+            "通过": order_n == 0 and bool(sim.get("通过")),
+            "实际": order_n,
+            "上限": 0,
+            "说明": "回绕后出队次序仍为先进先出",
         },
         "锁存告警": {
             "通过": latch == 0 and bool(synth.get("通过")),
@@ -87,13 +109,14 @@ def status():
     tools = ws.tool_status()
     return {
         "仿真次数": ws.stats.sim_count,
+        "红态仿真次数": ws.stats.sim_bug_count,
         "综合次数": ws.stats.synth_count,
         "演阵次数": ws.stats.drill_count,
         "进程异常": ws.stats.process_faults,
         "实例数": len(INSTANCES),
         "仿真器就绪": tools["仿真器"],
         "综合器就绪": tools["综合器"],
-        "说明": "环队观测台运行中。队册、水位、波迹与综合哨均可查看。",
+        "说明": "环队观测台运行中。队册、水位、波迹与综合哨均可查看；红绿两态独立缓存。",
     }
 
 
@@ -108,14 +131,15 @@ def level():
 
 
 @app.get("/api/wave")
-def wave():
-    return ws.wave_view()
+def wave(模式: str = Query(default=GREEN, pattern="^(green|red)$")):
+    return ws.wave_view(模式)
 
 
 @app.post("/api/sim/run")
-def sim_run():
-    sim = ws.run_sim()
-    gates = _gates({"仿真": sim})
+def sim_run(body: SimBody | None = None):
+    mode = (body or SimBody()).模式
+    sim = ws.run_sim(mode)
+    gates = _gates({"仿真": ws._last_sim}) if mode == GREEN else _gates({})
     return {"仿真": sim, "门槛": gates}
 
 
@@ -149,7 +173,7 @@ def drill_run(body: DrillBody):
 @app.post("/api/drill/run-all")
 def drill_all():
     batch = ws.run_all_drills()
-    # 整批前确保综合也跑过，五门可同轮看
+    # 整批前确保综合也跑过，各门可同轮看
     if ws._last_synth is None:
         ws.run_synth()
     gates = _gates(
@@ -165,32 +189,12 @@ def drill_all():
     return batch
 
 
-@app.get("/api/export/summary")
-def export_summary():
-    if ws._last_sim is None:
-        ws.run_sim()
-    if ws._last_synth is None:
-        ws.run_synth()
-    gates = _gates({})
-    sim = ws._last_sim or {}
-    synth = ws._last_synth or {}
-    lines = [
-        "环队 · 队况摘要",
-        f"时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
-        f"仿真：{'通过' if sim.get('通过') else '未过'} · 失败 {sim.get('失败条数')}",
-        f"末态水位：{sim.get('末态水位')} · 满：{sim.get('末态满')} · 空：{sim.get('末态空')}",
-        f"综合：{'通过' if synth.get('通过') else '未过'} · 锁存告警 {synth.get('锁存告警')}",
-        "门闩：",
-    ]
-    for name, g in gates.items():
-        lines.append(f"- {name}：{'过' if g['通过'] else '未过'} · {g['说明']}")
-    lines.append("实例：")
-    for inst in INSTANCES:
-        lines.append(f"- 〔{inst['编号']}〕{inst['队名']} · 深{inst['深度']} · 位宽{inst['位宽']}")
-    text = "\n".join(lines)
-    return {
-        "标题": "队况摘要",
-        "正文": text,
-        "行": [{"内容": ln} for ln in lines],
-        "整包通过": all(g["通过"] for g in gates.values()),
-    }
+@app.post("/api/export/summary")
+def export_summary(body: ExportBody | None = None):
+    mode = (body or ExportBody()).模式
+    return ws.export_summary(mode)
+
+
+@app.get("/api/export/list")
+def export_list():
+    return {"导出": ws.list_exports()}

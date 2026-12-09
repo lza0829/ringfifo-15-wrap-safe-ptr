@@ -1,8 +1,10 @@
-# yosys 综合脚本：读入环队，检查锁存推断
+# yosys 综合脚本：读入交付环队（不含负例模块），跑完整综合并检查锁存推断
+# 用法：yosys -Q -s check_latches.ys
+# 判据：日志不得出现 "inferred latch"，网表不得残留 $_DLATCH 单元
 read_verilog ../rtl/ring_fifo.v ../rtl/ring_fifo_top.v
 hierarchy -check -top ring_fifo_top
-proc; opt; fsm; opt; memory; opt
-techmap; opt
+proc; opt
+synth -top ring_fifo_top
 stat
-# 导出检查用日志；真正锁存检测由后端解析 yosys 警告/单元
+# 导出检查用网表；锁存检测由后端解析 yosys 警告/单元完成
 write_verilog -noattr /tmp/ringfifo_synth_out.v
